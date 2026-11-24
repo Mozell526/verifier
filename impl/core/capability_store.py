@@ -302,26 +302,50 @@ def _require_material_refs(text: str, *, field: str, catalog: bool | None = None
         raise ValueError(f"{field} 资料引用无效: {exc}") from exc
 
 
-def _store_lock(project_id: str) -> portalocker.Lock:
+def store_lock(project_id: str) -> portalocker.Lock:
     path = store_path(project_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     return portalocker.Lock(str(path) + ".lock", timeout=10)
 
 
-def save_capability(project_id: str, name: str, entry: Any, *, create_only: bool = False) -> Dict[str, Any]:
+def save_capability(
+    project_id: str, name: str, entry: Any, *, create_only: bool = False, copy_cases_from: str | None = None,
+) -> Dict[str, Any]:
     clean = validate_entry(name, entry)
+    if copy_cases_from is not None and (not create_only or not copy_cases_from or copy_cases_from == name):
+        raise ValueError("复制关联用例必须从已有场景创建不同名的新场景")
+    copied = []
     # 名称检查和整表写入在同一把锁内，避免并发创建覆盖同名场景或丢掉另一条新场景。
-    with _store_lock(project_id):
+    with store_lock(project_id):
         data = load_capability_map(project_id)
         if create_only and name in data:
             raise CapabilityExists(f"预设名 {name} 已存在，请使用其他名称")
+        if copy_cases_from is not None:
+            if copy_cases_from not in data:
+                raise ValueError(f"来源场景 {copy_cases_from} 不存在")
+            from .scenario_copy import copy_mock_cases
+
+            cases_path = store_path(project_id).with_name("mock_cases.json")
+            cases = json.loads(cases_path.read_text(encoding="utf-8")) if cases_path.exists() else []
+            if not isinstance(cases, list):
+                raise ValueError("mock_cases.json 必须是用例列表")
+            copied = copy_mock_cases(cases, project_id, copy_cases_from, name)
         data[str(name)] = clean
         _write(project_id, data)
-    return {"project_id": project_id, "name": name, "entry": data[str(name)], "count": len(data)}
+        if copied:
+            try:
+                write_active_artifact("project_mock_cases", cases_path, cases + copied, repository_root=ROOT.parent)
+            except Exception:
+                # 固定用例文件原子写入失败时撤销本次新场景，允许修正后安全重试。
+                del data[name]
+                _write(project_id, data)
+                raise
+    return {"project_id": project_id, "name": name, "entry": data[str(name)], "count": len(data),
+            "copied_case_count": len(copied)}
 
 
 def delete_capability(project_id: str, name: str) -> Dict[str, Any]:
-    with _store_lock(project_id):
+    with store_lock(project_id):
         data = load_capability_map(project_id)
         existed = str(name) in data
         data.pop(str(name), None)

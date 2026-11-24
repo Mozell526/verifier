@@ -1115,12 +1115,16 @@ def save_mock_cases(
     if output_path and output_path != "default":
         write_portable_export(target, mock_case_dicts)
     else:
-        write_active_artifact(
-            "project_mock_cases",
-            target,
-            mock_case_dicts,
-            repository_root=IMPL_ROOT.parent,
-        )
+        from .capability_store import store_lock
+
+        # 与复制场景时追加关联用例共用项目锁，避免并发写同一份固定数据集。
+        with store_lock(project_id):
+            write_active_artifact(
+                "project_mock_cases",
+                target,
+                mock_case_dicts,
+                repository_root=IMPL_ROOT.parent,
+            )
     return {
         "saved": True,
         "save_path": str(target),

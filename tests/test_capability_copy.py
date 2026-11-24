@@ -14,7 +14,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
-from impl.core import capability_store, materials_store
+from impl.core import capability_store, materials_store, pipeline
 from impl.server import service
 from impl.server.app import create_app
 
@@ -28,6 +28,7 @@ def scene_app(tmp_path, monkeypatch):
     root = tmp_path / "impl"
     monkeypatch.setattr(capability_store, "ROOT", root)
     monkeypatch.setattr(materials_store, "ROOT", root)
+    monkeypatch.setattr(pipeline, "IMPL_ROOT", root)
     package = root / "projects" / PROJECT
     package.mkdir(parents=True)
     (package / "materials.yaml").write_text("stores: [capability_map]\n", encoding="utf-8")
@@ -61,6 +62,128 @@ def scene_app(tmp_path, monkeypatch):
     saved = service.save_capability({"project": PROJECT, "name": "source", "entry": source, "create_only": True})
     app = create_app()
     return app, saved["entry"]
+
+
+@pytest.fixture
+def scene_cases(scene_app):
+    request = {"capability_ref": "source", "method": "POST", "url": "http://127.0.0.1:18000/explicit",
+               "headers": {"X-Case": "keep"}, "capability": "explicit capability",
+               "body": {"query": "source", "capability_ref": "business-data", "empty": None},
+               "business_trace_association": {"headers": {"traceparent": "old-run"}}}
+    base = {"id": "original", "project_id": PROJECT, "scenario": "source", "live_request": request,
+            "intent": {"scenario": "source", "query": "source", "user_context": {"name": "source"}},
+            "output": {"answer": "old result"}, "reference": {"answer": "provided reference"}}
+    multiturn = copy.deepcopy(base)
+    multiturn["id"] = "multi"
+    multiturn["seed"] = {"level": "transcript", "mode": "replay", "prefix_mode": "context",
+                         "prefix": [{"role": "assistant", "content": "history input"},
+                                    {"role": "user", "request": copy.deepcopy(request)}],
+                         "turns": [{"turn_index": 1, "request": copy.deepcopy(request),
+                                    "message": {"type": "request", "payload": copy.deepcopy(request)},
+                                    "extracted_output": {"answer": "old"}, "assistant": "old",
+                                    "error": "old error", "status": "done"},
+                                   {"turn_index": 2, "message": {"type": "text", "text": "source"},
+                                    "request": copy.deepcopy(request), "extracted_output": {"answer": "old"}}]}
+    replay = {**copy.deepcopy(base), "id": "from-trace", "live_request": {
+        "capability_ref": "source", "from_trace": {"trace_id": "recorded-input"}}}
+    unrelated = {**copy.deepcopy(base), "id": "other", "live_request": {"capability_ref": "other", "body": {"q": "x"}}}
+    # A misleading display label must not select an unrelated scene's request.
+    cases = [base, multiturn, replay, unrelated]
+    path = capability_store.store_path(PROJECT).with_name("mock_cases.json")
+    path.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+    return cases
+
+
+def test_copy_associated_mock_cases_and_dataset_loading(scene_app, scene_cases):
+    app, source = scene_app
+    path = capability_store.store_path(PROJECT).with_name("mock_cases.json")
+    with TestClient(app) as client:
+        body = {"project": PROJECT, "name": "variant", "entry": source, "create_only": True,
+                "copy_cases_from": "source"}
+        response = client.post("/api/capability/save", json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["copied_case_count"] == 3
+        all_cases = json.loads(path.read_text())
+        assert all_cases[:4] == scene_cases
+        copied = all_cases[4:]
+        assert len({c["id"] for c in all_cases}) == 7
+        for old, new in zip(scene_cases, copied):
+            assert new["scenario"] == new["intent"]["scenario"] == "variant"
+            assert new["live_request"]["capability_ref"] == "variant"
+            assert new["output"] is None and new["reference"] == old["reference"]
+            assert "business_trace_association" not in new["live_request"]
+        assert copied[0]["live_request"]["body"] == scene_cases[0]["live_request"]["body"]
+        for key in ("url", "headers", "method", "capability"):
+            assert copied[0]["live_request"][key] == scene_cases[0]["live_request"][key]
+        for turn in copied[1]["seed"]["turns"]:
+            assert turn["request"]["capability_ref"] == "variant"
+            assert not {"extracted_output", "assistant", "status", "error"}.intersection(turn)
+        assert copied[1]["seed"]["turns"][0]["message"]["payload"]["capability_ref"] == "variant"
+        assert copied[1]["seed"]["turns"][1]["message"]["text"] == "source"
+        assert copied[1]["seed"]["prefix"][0] == scene_cases[1]["seed"]["prefix"][0]
+        assert copied[1]["seed"]["prefix"][1]["request"]["capability_ref"] == "variant"
+        assert copied[2]["live_request"]["from_trace"] == {"trace_id": "recorded-input"}
+        datasets = client.post("/api/mock_datasets", json={"project": PROJECT, "count": 500}).json()["datasets"]
+        dataset = next(d for d in datasets if d["dimension_type"] == "variant")
+        assert len(dataset["cases"]) == 3
+        assert all(c["output"] is None for c in dataset["cases"])
+        before = path.read_bytes()
+        assert client.post("/api/capability/save", json=body).status_code == 409
+        assert path.read_bytes() == before
+
+
+def test_copy_cases_is_opt_in_and_empty_matches_are_reported(scene_app, scene_cases):
+    _, source = scene_app
+    path = capability_store.store_path(PROJECT).with_name("mock_cases.json")
+    before = path.read_bytes()
+    saved = service.save_capability({"project": PROJECT, "name": "without-cases", "entry": source, "create_only": True})
+    assert saved["copied_case_count"] == 0 and path.read_bytes() == before
+    saved = service.save_capability({"project": PROJECT, "name": "empty-copy", "entry": source,
+                                    "create_only": True, "copy_cases_from": "without-cases"})
+    assert saved["copied_case_count"] == 0 and path.read_bytes() == before
+    for extra in ({"create_only": False, "copy_cases_from": "source"},
+                  {"create_only": True, "copy_cases_from": "missing"}):
+        with pytest.raises(ValueError):
+            service.save_capability({"project": PROJECT, "name": "invalid", "entry": source, **extra})
+        assert "invalid" not in capability_store.load_capability_map(PROJECT)
+        assert path.read_bytes() == before
+
+
+def test_case_write_failure_rolls_back_new_scene(scene_app, scene_cases, monkeypatch):
+    _, source = scene_app
+    before = capability_store.load_capability_map(PROJECT)
+    path = capability_store.store_path(PROJECT).with_name("mock_cases.json")
+    raw = path.read_bytes()
+    write = capability_store.write_active_artifact
+
+    def fail_cases(family, *args, **kwargs):
+        if family == "project_mock_cases":
+            raise OSError("disk write failed")
+        return write(family, *args, **kwargs)
+
+    monkeypatch.setattr(capability_store, "write_active_artifact", fail_cases)
+    with pytest.raises(OSError, match="disk write failed"):
+        service.save_capability({"project": PROJECT, "name": "failed-copy", "entry": source,
+                                 "create_only": True, "copy_cases_from": "source"})
+    assert capability_store.load_capability_map(PROJECT) == before
+    assert path.read_bytes() == raw
+
+
+def test_concurrent_scene_copies_preserve_all_fixed_cases(scene_app, scene_cases):
+    _, source = scene_app
+    gate = threading.Barrier(2)
+
+    def create(name):
+        gate.wait(timeout=10)
+        return service.save_capability({"project": PROJECT, "name": name, "entry": source,
+                                        "create_only": True, "copy_cases_from": "source"})
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create, ["copy-a", "copy-b"]))
+    assert [r["copied_case_count"] for r in results] == [3, 3]
+    cases = json.loads(capability_store.store_path(PROJECT).with_name("mock_cases.json").read_text())
+    assert cases[:4] == scene_cases and len(cases) == 10
+    assert len({c["id"] for c in cases}) == 10
 
 
 def test_copy_api_roundtrip_and_duplicate_rejection(scene_app):
@@ -113,7 +236,7 @@ def test_concurrent_creates_do_not_overwrite_or_lose_scenes(scene_app):
     assert set(capability_store.load_capability_map(PROJECT)) == {"source", "same", "variant-a", "variant-b"}
 
 
-def test_scene_copy_browser(scene_app, tmp_path):
+def test_scene_copy_browser(scene_app, scene_cases, tmp_path):
     cli = shutil.which("playwright-cli")
     if not cli:
         pytest.skip("requires playwright-cli")

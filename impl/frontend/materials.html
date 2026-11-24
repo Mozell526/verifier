@@ -48,6 +48,10 @@
       <h2 id="editorTitle">新建预设</h2>
       <button class="secondary small" id="copyCapBtn" onclick="copyCap()" style="display:none">复制为新场景</button>
       <div class="hint" id="copyCapHint"></div>
+      <div id="copyCasesOptions" style="display:none">
+        <label style="display:flex;align-items:center;gap:8px;font-weight:400"><input id="copyCases" type="checkbox" style="width:auto" />同时复制关联用例（固定 Mock 数据集）</label>
+        <div class="hint">保留输入和参考答案，生成新 ID，清空运行结果。候选区和已保存用例池不复制。用例自带的接口地址、请求头和请求体保持原样；修改接口后请检查这些配置。</div>
+      </div>
       <label>预设名（小写字母开头，可含数字 / _ / -；作为 case 里的 capability_ref）</label>
       <input id="name" placeholder="如 client_search" />
       <label>能力描述（未启用扩展轴「能力兑现」框时轴1 使用；新建「能力兑现」框时预填为它的描述。系统定位，回答三问——①用户拿它办什么事（用户视角，勿写实现视角）②交付物被谁怎么消费执行（judge 据此把输出放到消费方语义下推演）③什么算办成/没办成。交付里有枚举值（意图标签、状态码、类型代码等）时，写清每个值是什么意思、各自要带哪些内容——评测不会替你猜，没写的只能按字面判。可写 {material://项目/资料id} 引用自由资料）</label>
@@ -854,6 +858,8 @@ function fillCapEditor(entry){
   document.getElementById('copyCapBtn').style.display=selected.key?'inline-block':'none';
   document.getElementById('copyCapHint').textContent=copying?'来源：'+selected.copyOf+'。已带入当前配置，保存后创建独立场景；资料和信息源继续共用。':'';
   document.getElementById('cancelCapCopyBtn').style.display=copying?'inline-block':'none';
+  document.getElementById('copyCasesOptions').style.display=copying?'block':'none';
+  document.getElementById('copyCases').checked=false;
   document.getElementById('saveCapBtn').textContent=selected.key?'保存':'保存新场景';
   document.getElementById('capability').value=entry.capability||'';
   document.getElementById('boundary').value=entry.boundary||'';
@@ -952,16 +958,18 @@ async function saveCap(){
   const emptyBox=(entry.axes||[]).findIndex(b=>{const f=axisDescriptionField(b.type);return f&&f.required&&!b.description.trim();});
   if(emptyBox>=0){setStatus('扩展评估轴 第 '+(emptyBox+1)+' 个框的描述不能为空',true);return;}
   const selection=selected, projectId=project();
+  const copyCasesFrom=selected.copyOf&&document.getElementById('copyCases').checked?selected.copyOf:null;
   capSaving=true;
   document.getElementById('saveCapBtn').disabled=true;
   try{
-    const saved=await post('/api/capability/save',{project:projectId,name:name,entry:entry,create_only:createOnly});
+    const saved=await post('/api/capability/save',{project:projectId,name:name,entry:entry,create_only:createOnly,copy_cases_from:copyCasesFrom});
     if(project()!==projectId||selected!==selection){return;}
     capEntries()[name]=saved.entry;
     // 直接使用后端保存后的完整配置，成功后即转为编辑状态。
     selectCap(name);
     const warnings=saved.warnings||[];
-    setStatus('已保存 '+name+'，评测立即可用（capability_ref: '+name+'）。'+(warnings.length?' 警告：'+warnings.join('；'):''));
+    const casesMessage=copyCasesFrom?' 已复制 '+saved.copied_case_count+' 条关联用例。'+(saved.copied_case_count?'在批量评测页「加载 Mock 数据集」中查看。':'来源场景没有关联的固定 Mock 用例。'):'';
+    setStatus('已保存 '+name+'，评测立即可用（capability_ref: '+name+'）。'+casesMessage+(warnings.length?' 警告：'+warnings.join('；'):''));
   }catch(err){if(project()===projectId&&selected===selection){setStatus('保存失败：'+err.message,true);}}
   finally{capSaving=false;document.getElementById('saveCapBtn').disabled=false;}
 }
