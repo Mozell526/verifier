@@ -46,6 +46,8 @@
     <!-- capability 预设编辑器（仅声明了 capability_map 的项目） -->
     <div class="card" id="capEditor" style="display:none">
       <h2 id="editorTitle">新建预设</h2>
+      <button class="secondary small" id="copyCapBtn" onclick="copyCap()" style="display:none">复制为新场景</button>
+      <div class="hint" id="copyCapHint"></div>
       <label>预设名（小写字母开头，可含数字 / _ / -；作为 case 里的 capability_ref）</label>
       <input id="name" placeholder="如 client_search" />
       <label>能力描述（未启用扩展轴「能力兑现」框时轴1 使用；新建「能力兑现」框时预填为它的描述。系统定位，回答三问——①用户拿它办什么事（用户视角，勿写实现视角）②交付物被谁怎么消费执行（judge 据此把输出放到消费方语义下推演）③什么算办成/没办成。交付里有枚举值（意图标签、状态码、类型代码等）时，写清每个值是什么意思、各自要带哪些内容——评测不会替你猜，没写的只能按字面判。可写 {material://项目/资料id} 引用自由资料）</label>
@@ -97,7 +99,8 @@
       <label>mock_body 请求模板（可选，JSON；{query} 为问题，{session_id} 为每个新 case 独立生成的会话 ID）</label>
       <textarea id="mockBody" style="min-height:160px" placeholder='{"user_text": "{query}"}'></textarea>
       <div class="row">
-        <button onclick="saveCap()">保存</button>
+        <button onclick="saveCap()" id="saveCapBtn">保存</button>
+        <button class="secondary" onclick="cancelCapCopy()" id="cancelCapCopyBtn" style="display:none">取消复制</button>
         <button class="danger" onclick="delCap()" id="deleteBtn" style="display:none">删除该预设</button>
       </div>
     </div>
@@ -839,13 +842,19 @@ function changeAxisType(i, typeId){
   if(!box.description.trim()){box.description=legacyDescriptionFor(typeId);}
   renderAxisBoxes();
 }
-function selectCap(name){
-  selected={type:'cap',key:name};
-  const entry=capEntries()[name]||{};
+let capDraft={};  // 完整配置快照：表单未展示的字段也随编辑和复制保存。
+let capSaving=false;
+function fillCapEditor(entry){
+  capDraft=structuredClone(entry);
   show('cap');renderSections();
-  document.getElementById('editorTitle').textContent='编辑：'+name;
-  document.getElementById('name').value=name;
-  document.getElementById('name').disabled=true;
+  const copying=!!selected.copyOf;
+  document.getElementById('editorTitle').textContent=copying?'复制为新场景':selected.key?'编辑：'+selected.key:'新建预设';
+  document.getElementById('name').value=selected.key||'';
+  document.getElementById('name').disabled=!!selected.key;
+  document.getElementById('copyCapBtn').style.display=selected.key?'inline-block':'none';
+  document.getElementById('copyCapHint').textContent=copying?'来源：'+selected.copyOf+'。已带入当前配置，保存后创建独立场景；资料和信息源继续共用。':'';
+  document.getElementById('cancelCapCopyBtn').style.display=copying?'inline-block':'none';
+  document.getElementById('saveCapBtn').textContent=selected.key?'保存':'保存新场景';
   document.getElementById('capability').value=entry.capability||'';
   document.getElementById('boundary').value=entry.boundary||'';
   const service=entry.service||{};
@@ -860,58 +869,55 @@ function selectCap(name){
   document.getElementById('businessTraceConfig').value=traceBody?JSON.stringify(traceBody,null,2):'';
   updateBusinessTraceHint();
   document.getElementById('mockBody').value=entry.mock_body?JSON.stringify(entry.mock_body,null,2):'';
-  document.getElementById('deleteBtn').style.display='inline-block';
+  document.getElementById('deleteBtn').style.display=selected.key?'inline-block':'none';
+  document.getElementById('fromTraceId').value='';
+  document.getElementById('fromTraceResult').textContent='';
   axisBoxes=(entry.axes||[]).map(a=>({type:a.type,enabled:!!a.enabled,description:a.description||''}));
   renderAxisBoxes();
   validateRefs();
   setStatus('');
 }
+function selectCap(name){
+  selected={type:'cap',key:name};
+  fillCapEditor(capEntries()[name]||{});
+}
 function newCap(){
   selected={type:'cap',key:null};
-  show('cap');renderSections();
-  document.getElementById('editorTitle').textContent='新建预设';
-  document.getElementById('name').value='';
-  document.getElementById('name').disabled=false;
-  document.getElementById('capability').value='';
-  document.getElementById('boundary').value='';
-  document.getElementById('serviceUrl').value='';
-  document.getElementById('serviceMethod').value='POST';
-  document.getElementById('serviceTimeout').value='';
-  document.getElementById('serviceResponseMode').value='json';
-  document.getElementById('serviceStartHint').value='';
-  document.getElementById('businessTraceProvider').value='';
-  document.getElementById('businessTraceConfig').value='';
-  document.getElementById('businessTraceHint').textContent='';
-  document.getElementById('mockBody').value='';
-  document.getElementById('deleteBtn').style.display='none';
   // 新建预设默认带一个已启用的主轴（能力兑现）框；描述留空时保存取能力描述。
-  axisBoxes=axisTypeById('fulfillment')?[{type:'fulfillment',enabled:true,description:''}]:[];
-  renderAxisBoxes();
-  validateRefs();
-  setStatus('');
+  fillCapEditor({axes:axisTypeById('fulfillment')?[{type:'fulfillment',enabled:true,description:''}]:[]});
 }
-async function saveCap(){
-  const name=document.getElementById('name').value.trim();
-  if(!name){setStatus('预设名不能为空', true);return;}
-  validateRefs();
-  const refError=document.getElementById('refStatus').textContent.trim();
-  if(refError){setStatus(refError, true);return;}
-  const entry={capability:document.getElementById('capability').value};
+function copyCap(){
+  if(!selected||selected.type!=='cap'||!selected.key||capSaving){return;}
+  let entry;
+  try{entry=readCapEntry();}catch(err){setStatus(err.message,true);return;}
+  const source=selected.key;
+  const base=source+'-copy';
+  let name=base, suffix=2;
+  while(Object.hasOwn(capEntries(),name)){name=base+'-'+suffix++;}
+  selected={type:'cap',key:null,copyOf:source};
+  fillCapEditor(entry);
+  document.getElementById('name').value=name;
+  document.getElementById('name').focus();
+  document.getElementById('name').select();
+}
+function cancelCapCopy(){
+  if(selected&&selected.copyOf&&!capSaving){selectCap(selected.copyOf);}
+}
+function readCapEntry(){
+  const entry=structuredClone(capDraft);
+  entry.capability=document.getElementById('capability').value;
+  // 可编辑字段以表单为准，包括主动清空；其余配置保留快照中的值。
+  for(const key of ['boundary','axes','service','mock_body','business_trace']){delete entry[key];}
   const boundary=document.getElementById('boundary').value.trim();
   if(boundary){entry.boundary=boundary;}
   syncAxisBoxesFromDom();
-  // 主轴框描述留空：取能力描述（与新建框预填同一口径）。
-  axisBoxes.forEach(b=>{if(b.type==='fulfillment'&&!b.description.trim()){b.description=legacyDescriptionFor('fulfillment');}});
   if(axisBoxes.length){
-    const emptyBox=axisBoxes.findIndex(b=>{const f=axisDescriptionField(b.type);return f&&f.required&&!b.description.trim();});
-    if(emptyBox>=0){setStatus('扩展评估轴 第 '+(emptyBox+1)+' 个框的描述不能为空', true);return;}
-    entry.axes=axisBoxes.map(b=>axisDescriptionField(b.type)
-      ?{type:b.type,enabled:b.enabled,description:b.description.trim()}
-      :{type:b.type,enabled:b.enabled});
+    entry.axes=structuredClone(axisBoxes);
   }
   const url=document.getElementById('serviceUrl').value.trim();
   if(url){
-    entry.service={url:url,method:document.getElementById('serviceMethod').value};
+    entry.service={...capDraft.service,url:url,method:document.getElementById('serviceMethod').value};
+    for(const key of ['timeout_seconds','response_mode','start_hint']){delete entry.service[key];}
     const timeout=document.getElementById('serviceTimeout').value;
     if(timeout){entry.service.timeout_seconds=Number(timeout);}
     const responseMode=document.getElementById('serviceResponseMode').value;
@@ -922,22 +928,42 @@ async function saveCap(){
   const mockText=document.getElementById('mockBody').value.trim();
   if(mockText){
     try{entry.mock_body=JSON.parse(mockText);}
-    catch(err){setStatus('mock_body 不是合法 JSON：'+err.message, true);return;}
+    catch(err){throw new Error('mock_body 不是合法 JSON：'+err.message);}
   }
+  const businessTrace=readBusinessTrace();
+  if(businessTrace){entry.business_trace=businessTrace;}
+  return entry;
+}
+async function saveCap(){
+  if(capSaving||!selected||selected.type!=='cap'){return;}
+  const name=document.getElementById('name').value.trim();
+  if(!/^[a-z][a-z0-9_-]*$/.test(name)){setStatus('预设名必须是小写字母开头，可含数字 / _ / -',true);return;}
+  const createOnly=!selected.key;
+  if(createOnly&&Object.hasOwn(capEntries(),name)){setStatus('预设名 '+name+' 已存在，请使用其他名称',true);return;}
+  validateRefs();
+  const refError=document.getElementById('refStatus').textContent.trim();
+  if(refError){setStatus(refError,true);return;}
+  let entry;
+  try{entry=readCapEntry();}catch(err){setStatus(err.message,true);return;}
+  // 只为空白新建预设预填主轴，编辑或复制时保留原来的轴配置。
+  if(createOnly&&!selected.copyOf){
+    (entry.axes||[]).forEach(b=>{if(b.type==='fulfillment'&&!b.description.trim()){b.description=entry.capability;}});
+  }
+  const emptyBox=(entry.axes||[]).findIndex(b=>{const f=axisDescriptionField(b.type);return f&&f.required&&!b.description.trim();});
+  if(emptyBox>=0){setStatus('扩展评估轴 第 '+(emptyBox+1)+' 个框的描述不能为空',true);return;}
+  const selection=selected, projectId=project();
+  capSaving=true;
+  document.getElementById('saveCapBtn').disabled=true;
   try{
-    const businessTrace=readBusinessTrace();
-    if(businessTrace){entry.business_trace=businessTrace;}
-  }catch(err){setStatus(err.message,true);return;}
-  // 页面不编辑过程职责（llm_probe_loop 写进本应轴的描述框，spec/alg/axis_loop.md §2.5）；已有的原样保留，由保存校验定去留
-  const kept=(capEntries()[name]||{}).process_obligations;
-  if(kept){entry.process_obligations=kept;}
-  try{
-    const saved=await post('/api/capability/save',{project:project(),name:name,entry:entry});
-    overview=await post('/api/materials',{project:project()});
+    const saved=await post('/api/capability/save',{project:projectId,name:name,entry:entry,create_only:createOnly});
+    if(project()!==projectId||selected!==selection){return;}
+    capEntries()[name]=saved.entry;
+    // 直接使用后端保存后的完整配置，成功后即转为编辑状态。
     selectCap(name);
-    const warnings=saved.warnings||[];   // 对外输出会去掉空值：没有警告时不带这个字段
+    const warnings=saved.warnings||[];
     setStatus('已保存 '+name+'，评测立即可用（capability_ref: '+name+'）。'+(warnings.length?' 警告：'+warnings.join('；'):''));
-  }catch(err){setStatus('保存失败：'+err.message, true);}
+  }catch(err){if(project()===projectId&&selected===selection){setStatus('保存失败：'+err.message,true);}}
+  finally{capSaving=false;document.getElementById('saveCapBtn').disabled=false;}
 }
 async function delCap(){
   if(!selected||selected.type!=='cap'||!selected.key){return;}

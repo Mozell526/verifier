@@ -13,6 +13,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict
 
+import portalocker
+
 from .portable_artifact import write_active_artifact
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +29,10 @@ MAX_CAPABILITY_CHARS = 20000
 ALLOWED_METHODS = ("POST", "PUT", "PATCH")
 # json：普通 JSON 响应。sse_last_frame：SSE 但最后一帧是全量内容（伪流式），取最后一帧评。
 ALLOWED_RESPONSE_MODES = ("json", "sse_last_frame")
+
+
+class CapabilityExists(ValueError):
+    """仅创建请求与已有预设重名。"""
 
 
 def store_path(project_id: str) -> Path:
@@ -296,18 +302,30 @@ def _require_material_refs(text: str, *, field: str, catalog: bool | None = None
         raise ValueError(f"{field} 资料引用无效: {exc}") from exc
 
 
-def save_capability(project_id: str, name: str, entry: Any) -> Dict[str, Any]:
-    data = load_capability_map(project_id)
-    data[str(name)] = validate_entry(name, entry)
-    _write(project_id, data)
+def _store_lock(project_id: str) -> portalocker.Lock:
+    path = store_path(project_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return portalocker.Lock(str(path) + ".lock", timeout=10)
+
+
+def save_capability(project_id: str, name: str, entry: Any, *, create_only: bool = False) -> Dict[str, Any]:
+    clean = validate_entry(name, entry)
+    # 名称检查和整表写入在同一把锁内，避免并发创建覆盖同名场景或丢掉另一条新场景。
+    with _store_lock(project_id):
+        data = load_capability_map(project_id)
+        if create_only and name in data:
+            raise CapabilityExists(f"预设名 {name} 已存在，请使用其他名称")
+        data[str(name)] = clean
+        _write(project_id, data)
     return {"project_id": project_id, "name": name, "entry": data[str(name)], "count": len(data)}
 
 
 def delete_capability(project_id: str, name: str) -> Dict[str, Any]:
-    data = load_capability_map(project_id)
-    existed = str(name) in data
-    data.pop(str(name), None)
-    _write(project_id, data)
+    with _store_lock(project_id):
+        data = load_capability_map(project_id)
+        existed = str(name) in data
+        data.pop(str(name), None)
+        _write(project_id, data)
     return {"project_id": project_id, "name": name, "deleted": existed, "count": len(data)}
 
 

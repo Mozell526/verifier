@@ -4,6 +4,14 @@ User-managed materials describe **what** to evaluate (glossaries, capability tex
 
 This file is the V1 runtime contract plus the V1.5 materialize CLI. Design background: `docs/materials-system-implementation.md`.
 
+## Scene copies
+
+The capability editor can copy its current configuration into an unsaved new scene. The copy has an independent name and configuration; material/source references remain shared, and cases and run history are not copied. Cancelling the copy writes nothing.
+
+`POST /api/capability/save` accepts `create_only: true` for new scenes, including copies. An existing name returns HTTP 409 without changing the store. Creation checks and read-modify-write operations (save/delete) share a per-project file lock. Ordinary edits use `create_only: false`.
+
+`/api/materials`, `/api/capabilities`, and `/api/capability/save` return complete editor data without report projection: nested nulls, empty containers and user-defined request keys must survive. The editor preserves supported fields not exposed by the form, while clearing a visible field explicitly removes that configuration.
+
 ## Layering
 
 The materials page is a read model over four layers, split by **writer × mutability**:
