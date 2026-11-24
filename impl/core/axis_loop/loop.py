@@ -29,7 +29,7 @@ from .definitions import START_READY, SUBMIT_PER_ITEM, AxisDef, Definitions, Dep
 from .ledger import ABSENT, DONE, HIDDEN, Change, Event, Ledger
 from .materials import BUILTIN_SPACES, MaterialTable, MaterialUnavailable, parse_entry, render
 from .reader import Reader, summarize
-from .text import dump
+from .text import dump, render_baml_schema
 from .validate import check_entry
 from .view import CallView, TaskView
 from .visible import Visible
@@ -202,9 +202,9 @@ def submit_tool(names: Sequence[str]) -> VerifiableTool:
 def _format(work: Work) -> str:
     if work.submit == SUBMIT_PER_ITEM:
         return (f"分条交：每个分项 submit(task_id={work.id!r}, item_id=<分项编号，写进 {work.item_key}>, payload=分项)，"
-                f"分项格式：{dump(acceptance.item_payload_schema(work))}\n"
-                f"全部分项交完后 submit(task_id={work.id!r}, payload=收尾)，收尾格式：{dump(work.model_schema())}")
-    return f"一次交齐：submit(task_id={work.id!r}, payload=...)，格式：{dump(work.model_schema())}"
+                f"分项 payload 类型定义（提交合法 JSON 实例）：\n{render_baml_schema(acceptance.item_payload_schema(work))}\n"
+                f"全部分项交完后 submit(task_id={work.id!r}, payload=收尾)，收尾 payload 类型定义：\n{render_baml_schema(work.model_schema())}")
+    return f"一次交齐：submit(task_id={work.id!r}, payload=...)，payload 类型定义（提交合法 JSON 实例）：\n{render_baml_schema(work.model_schema())}"
 
 
 class _Base(Hook):
