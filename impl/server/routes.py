@@ -437,6 +437,16 @@ def batch_status(payload: BatchStatusRequest) -> JSONResponse:
         return json_result({"error": str(exc)}, status_code=500)
 
 
+@router.post("/api/batch_pause")
+def batch_pause(payload: BatchStatusRequest) -> JSONResponse:
+    return route(batch_jobs.pause_batch, payload)
+
+
+@router.post("/api/batch_resume")
+def batch_resume(payload: BatchStatusRequest) -> JSONResponse:
+    return route(batch_jobs.resume_batch, payload)
+
+
 @router.post("/api/frontend_view")
 def frontend_view(payload: FrontendViewRequest) -> JSONResponse:
     return route(service.frontend_view, payload)
