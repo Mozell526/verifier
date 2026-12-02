@@ -29,5 +29,5 @@
    - `impl/frontend/materials.html`：支持 `case_outputs` 信息源管理/选用与评估轴 `scope` 下拉选择。
 
 5. **[已完成] 系统外盲测洗牌复原工具与全套测试**
-   - `scripts/blind_ab.py`：提供 `pack`（密码学乱序打包、候选正文模型名防泄漏阻断、密钥外置落盘）与 `unblind`（支持批次 JSON / 目录 / SQLite 复原，输出达标率、软排序均分、期望达成率、硬/软胜负矩阵与 Bradley-Terry Elo）；
+   - `scripts/blind_compare/`：统一收口 `sample`（分层抽样冻结与中性题号映射）、`collect`（内置本机模型覆写中继与审计流水的真实交付采集）、`pack`（密码学乱序打包、防泄漏阻断、密钥外置落盘）、`evaluate`（隔离实例盲评执行与零泄漏审计）与 `unblind`（支持批次 JSON / 目录 / SQLite 复原，输出达标率、软排序均分、期望达成率、硬/软胜负矩阵与 Bradley-Terry Elo）；
    - `tests/test_blind_compare.py`：覆盖三层登记、未启用零字节差异、双路径切分、路线 A/B 执行、V7 违规拦截与 `pack -> judge -> unblind` 端到端闭环验证。

@@ -161,7 +161,7 @@
 1. **`judge.py` 出口兼容**：
    - `main_axis_enabled` 认可根级启用 `fulfillment` **或** 根级启用 `ranking` 的场景；
    - 根级仅启用 `ranking`（无根级单点 `fulfillment`）时，`ranking`（及其硬依赖和已启用的上游轴）成功即记整案评估成功，`JudgeResult.overall_fulfillment.status` 按评估正常完结落位（`ranking.verdict == "判不了"` 落 `"not_evaluable"`，其余落 `"fulfilled"` 表示对比裁决已完成），`reasoning_summary` 写入 `[对比结论: <verdict> (<win_basis>)] <reason>`。
-2. **系统外洗牌与复原工具（`scripts/blind_ab.py`）**：
+2. **系统外实验管理与洗牌复原工具（`scripts/blind_compare/`）**：
    - `pack`：接收 2 份（或 $K$ 份）带模型标签的响应源（结果文件或在线端点），剥除元数据只取业务交付，对每道 `case_id` 用加密随机源独立打乱顺位编为 `1号, 2号, ...`，分别写出：
      - 盲测交付源 JSON（仅含 `{case_id: {"1号": ..., "2号": ...}}`，可一键写入或上传为 `case_outputs` 源）；
      - 私密顺位映射 `blind_key.json`（`{case_id: {"1号": "model_B", "2号": "model_A"}}`，留在用户指定本地路径，不入库）。

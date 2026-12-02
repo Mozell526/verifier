@@ -4,7 +4,7 @@
 3. split_candidates 结构化 JSON 零调用快路径（含单回答 JSON 防误拆保护）与自由文本锚点切片校验；
 4. 通用 scope 场景门禁（防混读整题交付、防跨 scope 校验错位、防循环等待）；
 5. 路线 A（轻量整题对比）与路线 B（K=3 槽位分房核事实/兑现/达标 + 汇总排序）及 V7 硬底线单调性反作弊拦截；
-6. blind_ab.py pack → execute_live + LlmProbeJudge + table_view → blind_ab.py unblind 端到端防泄漏与胜率精确还原。
+6. scripts/blind_compare pack → execute_live + LlmProbeJudge + table_view → scripts/blind_compare unblind 端到端防泄漏与胜率精确还原。
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from impl.projects.llm_probe_loop.eval_axes.registry import definitions
 from impl.projects.llm_probe_loop.eval_axes.sources import ProbeSources, registry as source_registry
 from impl.projects.llm_probe_loop.eval_axes.validate import validate_scenario_entry
 from impl.projects.llm_probe_loop.judge import LlmProbeJudge
-from scripts import blind_ab
+from scripts import blind_compare as blind_ab
 
 
 @pytest.fixture

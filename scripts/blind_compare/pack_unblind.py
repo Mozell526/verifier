@@ -1,18 +1,10 @@
-"""盲测多模型对比外部工具：盲化乱序打包（pack）与评后解密复原统计（unblind）。
+"""盲测多模型对比：盲化乱序打包（pack）与评后解密复原统计（unblind）。
 
 设计边界：
-- 评测阶段零身份泄漏：pack 剥离模型名、耗时与元数据，逐题独立密码学随机打乱槽位（1号、2号…），
+- 评测阶段零身份泄漏：pack 剥离模型名、会话号、追踪号、耗时与元数据，逐题独立密码学随机打乱槽位（1号、2号…），
   生成只含中性槽位的 case_outputs 数据源，并将真实映射密存至评测库外的 blind_key.json；
-- 评后一键复原聚合：unblind 读取评测结果与 blind_key.json，还原每题各模型真实水位、硬底线胜负、
-  同水位软排序胜负、HealthBench 式期望达成率、归一化 Borda 软排序分（rank_score）与 Bradley-Terry Elo。
-
-用法示例：
-  bash run.sh python scripts/blind_ab.py pack \\
-      --run qwen=out_qwen.json --run deepseek=out_ds.json \\
-      --out-source blind_outputs.json --key-out blind_key.json
-
-  bash run.sh python scripts/blind_ab.py unblind \\
-      --runs batch-status.json --key blind_key.json --out unblind_report.json
+- 评后一键复原聚合：unblind 读取评测结果与 blind_key.json（可选交叉核对 gold.json），还原每题各模型真实水位、
+  硬底线胜负、同水位软排序胜负、HealthBench 式期望达成率、归一化 Borda 软排序分（rank_score）与 Bradley-Terry Elo。
 """
 from __future__ import annotations
 
@@ -22,12 +14,17 @@ import math
 import random
 import secrets
 import sqlite3
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Optional
 from urllib import request as urlrequest
+
+# 典型传输层或追踪元数据字段：在整包 JSON 作为交付物时自动剥离，防身份/会话泄漏
+_STRIP_TRANSPORT_KEYS = frozenset({
+    "trace_id", "session_id", "conversation_id", "run_id", "request_id",
+    "model", "model_id", "latency_ms", "elapsed_ms", "usage",
+})
 
 
 def _extract_path(obj: Any, dotted: str) -> Any:
@@ -42,6 +39,19 @@ def _extract_path(obj: Any, dotted: str) -> Any:
     return cur
 
 
+def sanitize_delivery_payload(raw: Any) -> Any:
+    """递归剥离传输/追踪/模型标识元数据键，保留业务交付内容。"""
+    if isinstance(raw, Mapping):
+        return {
+            k: sanitize_delivery_payload(v)
+            for k, v in raw.items()
+            if str(k) not in _STRIP_TRANSPORT_KEYS
+        }
+    if isinstance(raw, list):
+        return [sanitize_delivery_payload(x) for x in raw]
+    return raw
+
+
 def _coerce_delivery_text(raw: Any, extract_field: str = "") -> str:
     if extract_field and isinstance(raw, (Mapping, list)):
         raw = _extract_path(raw, extract_field)
@@ -51,7 +61,6 @@ def _coerce_delivery_text(raw: Any, extract_field: str = "") -> str:
             raise ValueError("候选输出文本为空")
         return raw
     if isinstance(raw, Mapping):
-        # 兼容 verifier run / trace / 常见响应结构
         if isinstance(raw.get("run"), Mapping):
             return _coerce_delivery_text(raw["run"], extract_field)
         if isinstance(raw.get("trace"), Mapping):
@@ -60,12 +69,17 @@ def _coerce_delivery_text(raw: Any, extract_field: str = "") -> str:
             return _coerce_delivery_text(raw["extracted_output"]["output_text"])
         if "output_text" in raw and isinstance(raw["output_text"], str):
             return _coerce_delivery_text(raw["output_text"])
+        if "delivery" in raw and isinstance(raw["delivery"], (str, Mapping)):
+            return _coerce_delivery_text(raw["delivery"])
         if "output" in raw and isinstance(raw["output"], (str, Mapping)):
             return _coerce_delivery_text(raw["output"])
         if "response" in raw and isinstance(raw["response"], str):
             return _coerce_delivery_text(raw["response"])
-        if "answer" in raw and isinstance(raw["answer"], str):
-            return _coerce_delivery_text(raw["answer"])
+        # 若只是纯单字段 answer 对象，直接抽字符串；若同时带 gaps / fact_refs / sources 等交付字段则脱敏后整包序列化
+        biz_clean = sanitize_delivery_payload(raw)
+        if set(biz_clean) == {"answer"} and isinstance(biz_clean["answer"], str):
+            return _coerce_delivery_text(biz_clean["answer"])
+        raw = biz_clean
     if raw is None:
         raise ValueError("候选输出缺失（None）")
     text = json.dumps(raw, ensure_ascii=False)
@@ -80,8 +94,7 @@ def load_model_outputs_file(path: Path, *, extract_field: str = "") -> dict[str,
     if not raw_text:
         raise ValueError(f"{path}: 文件为空")
     if path.suffix.lower() == ".jsonl":
-        rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
-        parsed: Any = rows
+        parsed: Any = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
     else:
         parsed = json.loads(raw_text)
 
@@ -103,7 +116,7 @@ def load_model_outputs_file(path: Path, *, extract_field: str = "") -> dict[str,
         for idx, item in enumerate(parsed):
             if not isinstance(item, Mapping):
                 raise ValueError(f"{path}[{idx}] 必须是对象")
-            cid = str(item.get("case_id") or (item.get("case") or {}).get("case_id") or "").strip()
+            cid = str(item.get("case_id") or item.get("id") or (item.get("case") or {}).get("case_id") or "").strip()
             if not cid:
                 raise ValueError(f"{path}[{idx}] 缺少 case_id")
             payload = item.get("run") if "run" in item else item
@@ -118,7 +131,7 @@ def invoke_endpoint_for_cases(
     """按 cases.json 逐题请求在线 HTTP 接口，仅提取纯交付文本（剥离响应头、耗时与模型字段）。"""
     out: dict[str, str] = {}
     for case in cases:
-        cid = str(case.get("case_id") or "").strip()
+        cid = str(case.get("case_id") or case.get("id") or "").strip()
         if not cid:
             continue
         live_req = case.get("live_request") if isinstance(case.get("live_request"), Mapping) else {}
@@ -184,7 +197,10 @@ def pack_blind_outputs(
             if not allow_label_in_text:
                 leaked = [m for m in models if len(m) >= 3 and m.lower() in text.lower()]
                 if leaked:
-                    raise ValueError(f"case_id {cid!r} 的候选正文中疑似包含模型标识 {leaked}，已阻断防泄漏（确需放行可传 --allow-label-in-text）")
+                    raise ValueError(
+                        f"case_id {cid!r} 的候选正文中疑似包含模型标识 {leaked}，"
+                        "已阻断防泄漏（确需放行可传 --allow-label-in-text）"
+                    )
             slot_to_model[slot] = model_name
             slot_to_text[slot] = text
         key_cases[cid] = slot_to_model
@@ -232,7 +248,10 @@ def load_ranking_runs(source: str, *, project: str = "llm_probe_loop") -> dict[s
         conn = sqlite3.connect(p)
         conn.row_factory = sqlite3.Row
         try:
-            rows = conn.execute("SELECT case_json, run_json FROM current_cases WHERE project=? ORDER BY position", (project,)).fetchall()
+            rows = conn.execute(
+                "SELECT case_json, run_json FROM current_cases WHERE project=? ORDER BY position",
+                (project,),
+            ).fetchall()
         finally:
             conn.close()
         out: dict[str, dict[str, Any]] = {}
@@ -241,7 +260,7 @@ def load_ranking_runs(source: str, *, project: str = "llm_probe_loop") -> dict[s
                 continue
             case_obj = json.loads(row["case_json"])
             run_obj = json.loads(row["run_json"])
-            cid = str(case_obj.get("case_id") or (run_obj.get("trace") or {}).get("case_id") or "").strip()
+            cid = str(case_obj.get("case_id") or case_obj.get("id") or (run_obj.get("trace") or {}).get("case_id") or "").strip()
             r_out = _extract_ranking_output(run_obj)
             if cid and r_out is not None:
                 out[cid] = r_out
@@ -251,7 +270,7 @@ def load_ranking_runs(source: str, *, project: str = "llm_probe_loop") -> dict[s
         out = {}
         for f in sorted(p.glob("*.json")):
             data = json.loads(f.read_text(encoding="utf-8"))
-            cid = str(data.get("case_id") or f.stem).strip()
+            cid = str(data.get("case_id") or data.get("id") or f.stem).strip()
             r_out = _extract_ranking_output(data)
             if cid and r_out is not None:
                 out[cid] = r_out
@@ -267,7 +286,7 @@ def load_ranking_runs(source: str, *, project: str = "llm_probe_loop") -> dict[s
         for item in data:
             if not isinstance(item, Mapping):
                 continue
-            cid = str(item.get("case_id") or (item.get("trace") or {}).get("case_id") or "").strip()
+            cid = str(item.get("case_id") or item.get("id") or (item.get("trace") or {}).get("case_id") or "").strip()
             r_out = _extract_ranking_output(item)
             if cid and r_out is not None:
                 out[cid] = r_out
@@ -281,8 +300,14 @@ def load_ranking_runs(source: str, *, project: str = "llm_probe_loop") -> dict[s
     raise ValueError(f"无法从 {source!r} 解析对比排序结果")
 
 
-def _fit_bradley_terry_elo(models: Sequence[str], comparisons: Sequence[tuple[str, str, float]],
-                           *, anchor: float = 1500.0, scale: float = 400.0, iters: int = 200) -> dict[str, float]:
+def _fit_bradley_terry_elo(
+    models: Sequence[str],
+    comparisons: Sequence[tuple[str, str, float]],
+    *,
+    anchor: float = 1500.0,
+    scale: float = 400.0,
+    iters: int = 200,
+) -> dict[str, float]:
     """用带弱正则的 Bradley-Terry 最大似然（平局计各 0.5 胜）拟合多模型 Elo 分（均值锚定 1500）。"""
     if not models:
         return {}
@@ -311,6 +336,8 @@ def _fit_bradley_terry_elo(models: Sequence[str], comparisons: Sequence[tuple[st
 def unblind_results(
     ranking_by_case: Mapping[str, Mapping[str, Any]],
     blind_key: Mapping[str, Any],
+    *,
+    cases_meta: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> dict[str, Any]:
     """结合 blind_key 还原真实模型身份，计算客观水位达标率、软排序胜率、期望达成率与两两胜平负矩阵。"""
     key_cases = blind_key.get("cases") if isinstance(blind_key.get("cases"), Mapping) else {}
@@ -319,7 +346,7 @@ def unblind_results(
         raise ValueError("blind_key 中未找到模型列表")
 
     per_case: list[dict[str, Any]] = []
-    agg = {
+    agg: dict[str, dict[str, Any]] = {
         m: {
             "evaluated_cases": 0,
             "decidable_cases": 0,
@@ -327,6 +354,8 @@ def unblind_results(
             "gate_pass": 0,
             "gate_fail": 0,
             "gate_unknown": 0,
+            "first_tier_count": 0,
+            "sole_winner_count": 0,
             "rank_scores": [],
             "rubric_scores": [],
             "blocking_rubric_scores": [],
@@ -359,6 +388,7 @@ def unblind_results(
         tier_by_model: dict[str, int] = {}
         gate_by_model: dict[str, str] = {}
         undecidable_case = (verdict == "判不了" or win_basis == "undecidable")
+        top_tier_models = tiers_models[0] if tiers_models else []
 
         for slot, model_name in slot_map.items():
             sc = score_map[slot]
@@ -392,6 +422,10 @@ def unblind_results(
             else:
                 st["decidable_cases"] += 1
                 st["rank_scores"].append(float(sc["rank_score"]))
+                if tier_idx == 1:
+                    st["first_tier_count"] += 1
+                    if len(top_tier_models) == 1:
+                        st["sole_winner_count"] += 1
 
         for a, b in combinations(models, 2):
             if a not in tier_by_model or b not in tier_by_model:
@@ -414,14 +448,17 @@ def unblind_results(
                 pk["ties"] += 1
                 bt_pairs.append((a, b, 0.5))
 
-        per_case.append({
+        case_entry: dict[str, Any] = {
             "case_id": cid,
             "blind_verdict": verdict,
             "win_basis": win_basis,
             "model_ranking": tiers_models,
             "reason": str(r_out.get("reason") or ""),
             "models": model_detail,
-        })
+        }
+        if cases_meta and cid in cases_meta:
+            case_entry["meta"] = dict(cases_meta[cid])
+        per_case.append(case_entry)
 
     elo_map = _fit_bradley_terry_elo(models, bt_pairs)
     leaderboard = []
@@ -435,6 +472,8 @@ def unblind_results(
             "decidable_cases": dec,
             "undecidable_cases": st["undecidable_cases"],
             "pass_rate": round(st["gate_pass"] / ev, 4) if ev else 0.0,
+            "first_tier_rate": round(st["first_tier_count"] / dec, 4) if dec else 0.0,
+            "sole_win_rate": round(st["sole_winner_count"] / dec, 4) if dec else 0.0,
             "mean_rank_score": round(sum(st["rank_scores"]) / dec, 4) if dec else 0.0,
             "mean_rubric_score": round(sum(st["rubric_scores"]) / ev, 4) if ev else 0.0,
             "mean_blocking_rubric_score": round(sum(st["blocking_rubric_scores"]) / ev, 4) if ev else 0.0,
@@ -463,24 +502,51 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
         "",
         "## 模型综合榜",
         "",
-        "| 排名 | 模型 | 评估题数 | 达标率 (gate=达标) | 软排序均分 (rank_score) | 期望达成率 (rubric) | 必达达成率 | Elo |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|",
+        "| 排名 | 模型 | 评估题数 | 达标率 (gate=达标) | 首档率 (含并列) | 独赢率 | 软排序均分 (rank_score) | 期望达成率 (rubric) | 必达达成率 | Elo |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for idx, row in enumerate(report.get("leaderboard") or [], 1):
         lines.append(
             f"| {idx} | {row['model']} | {row['evaluated_cases']} | "
-            f"{row['pass_rate']*100:.1f}% | {row['mean_rank_score']:.4f} | "
+            f"{row['pass_rate']*100:.1f}% | {row.get('first_tier_rate', 0.0)*100:.1f}% | "
+            f"{row.get('sole_win_rate', 0.0)*100:.1f}% | {row['mean_rank_score']:.4f} | "
             f"{row['mean_rubric_score']*100:.1f}% | {row['mean_blocking_rubric_score']*100:.1f}% | {row['elo']:.1f} |"
         )
-    lines.extend(["", "## 两两对决明细（硬底线胜 vs 同水位软排序胜）", "",
-                  "| 对决 | A 总胜 (硬/软) | 平局 | B 总胜 (硬/软) | 存疑不可判 | A 净胜分率 |",
-                  "|---|---:|---:|---:|---:|---:|"])
+    lines.extend([
+        "",
+        "## 两两对决明细（硬底线胜 vs 同水位软排序胜）",
+        "",
+        "| 对决 | A 总胜 (硬/软) | 平局 | B 总胜 (硬/软) | 存疑不可判 | A 净胜分率 |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
     for key, pk in (report.get("pairwise") or {}).items():
         lines.append(
             f"| {key} | {pk['a_wins']} ({pk['a_hard_wins']}/{pk['a_soft_wins']}) | "
             f"{pk['ties']} | {pk['b_wins']} ({pk['b_hard_wins']}/{pk['b_soft_wins']}) | "
             f"{pk['undecidable']} | {pk['a_score_rate']*100:.1f}% |"
         )
+
+    cases = report.get("cases") or []
+    if cases:
+        lines.extend([
+            "",
+            "## 逐题复原明细",
+            "",
+            "| 题号 | 胜出区分 (win_basis) | 复原分档排序 (从优到劣) | 各模型水位与得分 | 核心判据摘要 |",
+            "|---|---|---|---|---|",
+        ])
+        for c in cases:
+            tiers_str = " > ".join(" = ".join(t) for t in c.get("model_ranking") or [])
+            m_parts = []
+            for m, d in (c.get("models") or {}).items():
+                m_parts.append(f"{m}({d['blind_slot']}:{d['gate']},r={d['rank_score']:.2f},rub={d['rubric_score']:.2f})")
+            reason_short = str(c.get("reason") or "").replace("\n", " ").replace("|", "｜")
+            if len(reason_short) > 90:
+                reason_short = reason_short[:87] + "..."
+            lines.append(
+                f"| {c['case_id']} | {c['win_basis']} | {tiers_str} | "
+                f"{'<br>'.join(m_parts)} | {reason_short} |"
+            )
     return "\n".join(lines)
 
 
@@ -496,10 +562,7 @@ def _parse_kv(items: Sequence[str], flag: str) -> list[tuple[str, str]]:
     return out
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="盲测多候选打包（pack）与复原统计（unblind）工具")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
+def add_pack_subparser(sub: Any) -> Any:
     p_pack = sub.add_parser("pack", help="将多模型输出去身份、逐题乱序打包为 case_outputs 源与密存 blind_key.json")
     p_pack.add_argument("--cases", help="可选 cases.json 路径（校验题目全集，或供 --endpoint 在线请求使用）")
     p_pack.add_argument("--run", action="append", default=[], help="离线结果文件：模型名=路径（可多次指定）")
@@ -510,62 +573,98 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pack.add_argument("--out-source", help="输出 case_outputs JSON 文件路径")
     p_pack.add_argument("--register-source", help="直接注册/更新到当前实例 llm_probe_loop 的信息源名称")
     p_pack.add_argument("--key-out", required=True, help="密存真实模型映射的 blind_key.json 输出路径（切勿放入评测目录）")
+    p_pack.add_argument("--seed", type=int, default=None, help="可选固定随机种子（默认使用密码学安全随机源）")
     p_pack.add_argument("--allow-label-in-text", action="store_true", help="允许候选正文中出现模型标识字样")
+    return p_pack
 
+
+def add_unblind_subparser(sub: Any) -> Any:
     p_unblind = sub.add_parser("unblind", help="结合 blind_key.json 复原评测结果并统计胜率与达标率")
     p_unblind.add_argument("--runs", required=True, help="批次 JSON、报告目录或 latest_runs.sqlite3 路径")
     p_unblind.add_argument("--key", required=True, help="pack 阶段生成的 blind_key.json 路径")
+    p_unblind.add_argument("--cases-meta", help="可选题目元数据 JSON（仅评后人工对照，不进评测上下文）")
     p_unblind.add_argument("--project", default="llm_probe_loop", help="读取 sqlite 时的项目 ID")
     p_unblind.add_argument("--out", help="可选输出完整复原 JSON 报告路径")
+    p_unblind.add_argument("--md-out", help="可选输出 Markdown 报告路径")
+    return p_unblind
 
-    args = parser.parse_args(argv)
-    if args.cmd == "pack":
-        cases_list: Optional[list[dict[str, Any]]] = None
-        case_ids: Optional[list[str]] = None
-        if args.cases:
-            raw_cases = json.loads(Path(args.cases).read_text(encoding="utf-8"))
-            cases_list = raw_cases["cases"] if isinstance(raw_cases, Mapping) and "cases" in raw_cases else list(raw_cases)
-            case_ids = [str(c["case_id"]) for c in cases_list if isinstance(c, Mapping) and c.get("case_id")]
 
-        runs_by_model: dict[str, dict[str, str]] = {}
-        for label, path_str in _parse_kv(args.run, "--run"):
-            runs_by_model[label] = load_model_outputs_file(Path(path_str), extract_field=args.extract_field)
-        for label, url in _parse_kv(args.endpoint, "--endpoint"):
-            if not cases_list:
-                raise ValueError("使用 --endpoint 在线请求时必须提供 --cases")
-            runs_by_model[label] = invoke_endpoint_for_cases(cases_list, url, extract_field=args.extract_field)
+def run_pack_cli(args: argparse.Namespace) -> int:
+    cases_list: Optional[list[dict[str, Any]]] = None
+    case_ids: Optional[list[str]] = None
+    if args.cases:
+        raw_cases = json.loads(Path(args.cases).read_text(encoding="utf-8"))
+        cases_list = raw_cases["cases"] if isinstance(raw_cases, Mapping) and "cases" in raw_cases else list(raw_cases)
+        case_ids = [
+            str(c.get("case_id") or c.get("id"))
+            for c in cases_list
+            if isinstance(c, Mapping) and (c.get("case_id") or c.get("id"))
+        ]
 
-        if not args.out_source and not args.register_source:
-            raise ValueError("pack 需至少指定 --out-source 或 --register-source 之一")
+    runs_by_model: dict[str, dict[str, str]] = {}
+    for label, path_str in _parse_kv(args.run, "--run"):
+        runs_by_model[label] = load_model_outputs_file(Path(path_str), extract_field=args.extract_field)
+    for label, url in _parse_kv(args.endpoint, "--endpoint"):
+        if not cases_list:
+            raise ValueError("使用 --endpoint 在线请求时必须提供 --cases")
+        runs_by_model[label] = invoke_endpoint_for_cases(cases_list, url, extract_field=args.extract_field)
 
-        source_entry, blind_key = pack_blind_outputs(
-            runs_by_model, case_ids=case_ids, fmt=args.format,
-            description=args.description, allow_label_in_text=args.allow_label_in_text,
-        )
-        key_path = Path(args.key_out)
-        key_path.parent.mkdir(parents=True, exist_ok=True)
-        key_path.write_text(json.dumps(blind_key, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not args.out_source and not args.register_source:
+        raise ValueError("pack 需至少指定 --out-source 或 --register-source 之一")
 
-        if args.out_source:
-            out_path = Path(args.out_source)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json.dumps(source_entry, ensure_ascii=False, indent=2), encoding="utf-8")
-        if args.register_source:
-            from impl.projects.llm_probe_loop.eval_axes.sources import save_source
-            save_source(args.register_source, source_entry)
+    source_entry, blind_key = pack_blind_outputs(
+        runs_by_model,
+        case_ids=case_ids,
+        fmt=args.format,
+        description=args.description,
+        seed=args.seed,
+        allow_label_in_text=args.allow_label_in_text,
+    )
+    key_path = Path(args.key_out)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.write_text(json.dumps(blind_key, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        print(f"已盲化打包 {len(source_entry['cases'])} 题 × {len(blind_key['models'])} 个模型；密钥已写入 {key_path}")
-        return 0
+    if args.out_source:
+        out_path = Path(args.out_source)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(source_entry, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.register_source:
+        from impl.projects.llm_probe_loop.eval_axes.sources import save_source
+        save_source(args.register_source, source_entry)
 
+    print(f"已盲化打包 {len(source_entry['cases'])} 题 × {len(blind_key['models'])} 个模型；密钥已写入 {key_path}")
+    return 0
+
+
+def run_unblind_cli(args: argparse.Namespace) -> int:
     blind_key = json.loads(Path(args.key).read_text(encoding="utf-8"))
     ranking_runs = load_ranking_runs(args.runs, project=args.project)
-    report = unblind_results(ranking_runs, blind_key)
+    cases_meta = None
+    if getattr(args, "cases_meta", None):
+        cases_meta = json.loads(Path(args.cases_meta).read_text(encoding="utf-8"))
+    report = unblind_results(ranking_runs, blind_key, cases_meta=cases_meta)
+    md_text = format_markdown_summary(report)
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(format_markdown_summary(report))
+    if getattr(args, "md_out", None):
+        md_path = Path(args.md_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md_text + "\n", encoding="utf-8")
+    print(md_text)
     return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="盲测多候选打包（pack）与复原统计（unblind）工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    add_pack_subparser(sub)
+    add_unblind_subparser(sub)
+    args = parser.parse_args(argv)
+    if args.cmd == "pack":
+        return run_pack_cli(args)
+    return run_unblind_cli(args)
 
 
 if __name__ == "__main__":
