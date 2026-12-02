@@ -137,6 +137,14 @@ def validate_entry(name: str, entry: Any) -> Dict[str, Any]:
             raise ValueError("business_trace.config 必须是对象")
         # provider 专属字段由 llm_probe 在保存和运行前校验；core 只保留稳定信封。
         clean["business_trace"] = {"provider": provider, "config": dict(config)}
+    case_criteria = entry.get("case_criteria")
+    if case_criteria not in (None, "", {}):
+        if not isinstance(case_criteria, dict) or set(case_criteria) != {"source"}:
+            raise ValueError("case_criteria 写成 {source: 登记名}")
+        source = str(case_criteria.get("source") or "").strip()
+        if not TRACE_SOURCE_PATTERN.fullmatch(source):
+            raise ValueError("case_criteria.source 必须是合法的信息源登记名")
+        clean["case_criteria"] = {"source": source}
     mock_body = entry.get("mock_body")
     if mock_body not in (None, "", {}):
         if not isinstance(mock_body, dict):

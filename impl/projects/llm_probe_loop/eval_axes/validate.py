@@ -13,9 +13,10 @@ from impl.core.capability_store import load_capability_map
 
 from .materials import registry as material_registry
 from .registry import PROJECT, definitions
-from .sources import selected_categories, validate_source_capability, validate_source_refs
+from .sources import load_case_criteria_source, selected_categories, validate_source_capability, validate_source_refs
 
 MAX_DESCRIPTION_CHARS = 20000
+CRITERIA_MATERIAL = "case.criteria"
 
 
 @dataclass(frozen=True)
@@ -84,13 +85,29 @@ def validate_scenario_entry(entry: Mapping[str, Any], *, owner: str) -> Scenario
                 errors.append(f"service.headers 的 {', '.join(clash)} 由评测方按 trace 源自动生成，不要写")
         except ValueError as exc:
             errors.append(f"business_trace: {exc}")
+    criteria_sel = entry.get("case_criteria")
+    uses_criteria = [k for k in axes.enabled if k in defs.axes
+                     and any(m == CRITERIA_MATERIAL or m.startswith(CRITERIA_MATERIAL + ".") for m in defs.axes[k].materials)]
+    if criteria_sel:
+        if not isinstance(criteria_sel, Mapping) or set(criteria_sel) != {"source"} or not str(criteria_sel.get("source") or "").strip():
+            errors.append("case_criteria: 写成 {source: 单题标准源登记名}")
+        else:
+            try:
+                load_case_criteria_source(str(criteria_sel["source"]).strip())
+            except ValueError as exc:
+                errors.append(f"case_criteria: {exc}")
+    elif uses_criteria:
+        errors.append(f"{'、'.join(uses_criteria)} 需要选用 case_criteria 单题标准源，场景未选择")
     if errors:
         raise ValueError(f"{owner}: 评测轴配置无效：" + "；".join(errors))
     try:  # 选用看全部框（含没启用的）：选了信息源却没开用它的轴，要提醒
         selected = selected_categories(axes.notes.values())
     except (ValueError, KeyError):
         selected = categories
-    return ScenarioAxes(axes.enabled, axes.notes, tuple(scenario_warnings(defs, axes.enabled, selected)))
+    warnings = list(scenario_warnings(defs, axes.enabled, selected))
+    if criteria_sel and not uses_criteria:
+        warnings.append("场景选用了 case_criteria 单题标准源，但没有启用的轴用它")
+    return ScenarioAxes(axes.enabled, axes.notes, tuple(warnings))
 
 
 def load_scenario_axes(scenario_id: str) -> ScenarioAxes:

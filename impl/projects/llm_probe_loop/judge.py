@@ -61,9 +61,10 @@ def _main_axis_result(judge, trace: RunTrace) -> JudgeResult:
                                      {"kind": MAIN_AXIS_SOURCE, "value": "eval_axes." + MAIN_AXIS}])
     by_type = {r.get("type_id"): r for r in report["results"]}
     main = by_type.get(MAIN_AXIS) or {"type_id": MAIN_AXIS, "status": "missing"}
-    # 主轴本身必须成功；上游只在预设启用了且确实跑了（没被判不适用）时才要求成功。
+    # 主轴本身必须成功；上游及已启用的达标轴只在预设启用了且确实跑了（没被判不适用）时才要求成功。
+    must_succeed = set(main_axis_upstream()) | {"criteria"}
     broken = ([main] if main.get("status") != STATUS_SUCCEEDED else []) + [
-        by_type[t] for t in sorted(main_axis_upstream())
+        by_type[t] for t in sorted(must_succeed)
         if t in by_type and by_type[t].get("status") == STATUS_FAILED]
     if broken:
         detail = "；".join(f"{r.get('title') or r.get('type_id')}：{r.get('status')} {str(r.get('error') or '')[:300]}".strip() for r in broken)
@@ -77,6 +78,33 @@ def _main_axis_result(judge, trace: RunTrace) -> JudgeResult:
     keep = {f.name for f in fields(JudgeResult)}
     output = {k: v for k, v in (main.get("output") or {}).items() if k in keep}
     result = normalize_judge_result({**output, "trace_id": trace.trace_id, "project_id": trace.project_id})
+    crit = by_type.get("criteria") or {}
+    crit_out = crit.get("output") if crit.get("status") == STATUS_SUCCEEDED and isinstance(crit.get("output"), dict) else {}
+    crit_items = crit_out.get("items") or []
+    if crit_items:
+        from impl.core.judge import ensure_business_expectation
+        from impl.core.schema import FulfillmentAssessment
+
+        status_map = {"达到": "fulfilled", "没达到": "not_fulfilled", "判不了": "not_evaluable"}
+        assessments = list(result.fulfillment_assessments or [])
+        for item in crit_items:
+            exp_id = f"criteria:{item['criterion_id']}"
+            ensure_business_expectation(
+                result, exp_id, blocking=bool(item.get("blocking", True)),
+                expected_outcome=str(item.get("statement") or ""),
+                acceptance_criteria=[str(item.get("criterion_quote") or "")],
+                downstream_consumer="case_criteria",
+            )
+            assessments.append(FulfillmentAssessment(
+                expectation_id=exp_id,
+                status=status_map.get(str(item.get("verdict") or ""), "not_evaluable"),
+                actual_evidence=list(item.get("evidence") or []),
+                downstream_impact=str(item.get("reason") or ""),
+            ))
+        result.fulfillment_assessments = assessments
+        crit_reason = str(crit_out.get("reason") or "").strip()
+        if crit_reason:
+            result.reasoning_summary = f"{result.reasoning_summary}；[单题标准] {crit_reason}".strip("；")
     result.evidence = [*(result.evidence or []), {"kind": MAIN_AXIS_SOURCE, "value": "eval_axes." + MAIN_AXIS}]
     return result
 

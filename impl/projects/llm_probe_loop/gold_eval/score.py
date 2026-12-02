@@ -63,6 +63,31 @@ def _resolve_case_key(
     raise KeyError(f"无法将运行记录 case_id={raw_id!r} (trace_ids={list(trace_ids)}) 对应到 gold.json")
 
 
+def combine_criteria_pred(
+    pred: str | None,
+    reason: str,
+    crit: Mapping[str, Any] | None,
+) -> tuple[str | None, str, str]:
+    """将 fulfillment 三态 pred 与已启用的 criteria 轴结果合成最终 pred。返回 (pred, reason, error)。"""
+    if not crit:
+        return pred, reason, ""
+    if crit.get("status") in ("failed", "blocked"):
+        err = str(crit.get("error") or f"criteria status={crit.get('status')!r}")
+        return None, "", err
+    if crit.get("status") != "succeeded":
+        return pred, reason, ""
+    crit_out = crit.get("output") if isinstance(crit.get("output"), Mapping) else {}
+    crit_v = crit_out.get("verdict")
+    crit_r = str(crit_out.get("reason") or "").strip()
+    if crit_v == "没达标":
+        pred = "not_fulfilled"
+    elif crit_v == "判不了" and pred == "fulfilled":
+        pred = "not_evaluable"
+    if crit_v in ("达标", "没达标", "判不了") and crit_r:
+        reason = f"{reason}；[单题标准] {crit_r}".strip("；")
+    return pred, reason, ""
+
+
 def _parse_pipeline_run(run: Mapping[str, Any]) -> dict[str, Any]:
     raw_id = str(run.get("case_id") or (run.get("trace") or {}).get("case_id") or run.get("id") or "")
     trace_ids = _extract_trace_ids_from_pipeline_run(run)
@@ -73,6 +98,7 @@ def _parse_pipeline_run(run: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(r, Mapping) and r.get("type_id")
     }
     ff = results.get("fulfillment") or {}
+    crit = results.get("criteria")
     mv = eval_axes.get("main_verdict") if isinstance(eval_axes.get("main_verdict"), Mapping) else {}
     main_verdict = mv.get("verdict")
 
@@ -102,6 +128,18 @@ def _parse_pipeline_run(run: Mapping[str, Any]) -> dict[str, Any]:
 
     out = ff.get("output") if isinstance(ff.get("output"), Mapping) else {}
     pred = ff.get("verdict") or out.get("verdict") or (out.get("overall_fulfillment") or {}).get("status")
+    reason = str(out.get("reasoning_summary") or "")
+    pred, reason, crit_err = combine_criteria_pred(pred, reason, crit)
+    if crit_err:
+        return {
+            "raw_id": raw_id,
+            "trace_ids": trace_ids,
+            "status": "failed",
+            "pred": None,
+            "main_verdict": main_verdict,
+            "reason": "",
+            "error": crit_err,
+        }
     if pred not in LABELS:
         return {
             "raw_id": raw_id,
@@ -118,7 +156,7 @@ def _parse_pipeline_run(run: Mapping[str, Any]) -> dict[str, Any]:
         "status": "ok",
         "pred": pred,
         "main_verdict": main_verdict,
-        "reason": str(out.get("reasoning_summary") or ""),
+        "reason": reason,
         "error": "",
     }
 

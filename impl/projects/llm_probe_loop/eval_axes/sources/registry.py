@@ -130,7 +130,9 @@ def parse_mcp(name: str, entry: dict, *, expand: bool = True) -> McpSource:
 
 
 TRACE_TYPES = ("agno", "langfuse")
+CRITERIA_TYPE = "case_criteria"
 _TRACE_KEYS = {"type", "description", "config"}
+_CRITERIA_KEYS = {"type", "description", "cases"}
 
 
 @dataclass(frozen=True)
@@ -139,6 +141,14 @@ class TraceSource:
     name: str
     type: str
     config: dict
+
+
+@dataclass(frozen=True)
+class CaseCriteriaSource:
+    """单题标准源登记：按 case_id 精确索引的单题特定评测标准（稀疏表，只列有标准的少数 case）。"""
+    name: str
+    cases: dict[str, str]
+    description: str = ""
 
 
 def parse_trace(name: str, entry: dict, expand: bool = True) -> TraceSource:
@@ -155,7 +165,27 @@ def parse_trace(name: str, entry: dict, expand: bool = True) -> TraceSource:
     return TraceSource(name=name, type=str(entry["type"]), config=dict(config))
 
 
-_PARSERS = {"es": parse_es, "mcp": parse_mcp, "agno": parse_trace, "langfuse": parse_trace}
+def parse_case_criteria(name: str, entry: dict, expand: bool = True) -> CaseCriteriaSource:
+    label = f"knowledge_sources.{name}"
+    _check_keys(entry, _CRITERIA_KEYS, label)
+    description = entry.get("description", "")
+    if not isinstance(description, str):
+        raise ValueError(f"{label}.description 必须是字符串")
+    raw_cases = entry.get("cases")
+    if not isinstance(raw_cases, dict):
+        raise ValueError(f"{label}.cases 必须是 {{case_id: 标准文本}} 对象")
+    cases: dict[str, str] = {}
+    for cid, text in raw_cases.items():
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"{label}.cases 的键必须是非空 case_id 字符串")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"{label}.cases[{cid!r}] 必须是非空标准文本（无特定标准的题不要写入）")
+        cases[cid.strip()] = text.strip()
+    return CaseCriteriaSource(name=name, cases=cases, description=description)
+
+
+_PARSERS = {"es": parse_es, "mcp": parse_mcp, "agno": parse_trace, "langfuse": parse_trace,
+            CRITERIA_TYPE: parse_case_criteria}
 
 
 def load_registry() -> dict:
@@ -192,6 +222,10 @@ def load_es_source(name: str) -> EsSource:
 
 def load_mcp_source(name: str) -> McpSource:
     return _load(name, "mcp")
+
+
+def load_case_criteria_source(name: str) -> CaseCriteriaSource:
+    return _load(name, CRITERIA_TYPE)
 
 
 def validate_source_entry(name: str, entry) -> dict:

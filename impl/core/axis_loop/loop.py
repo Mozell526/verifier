@@ -574,9 +574,12 @@ class AxisLoop:
 
     def _plan(self, loop: str, members: list[str], entries: list[str], plan: Any
               ) -> list[tuple[str, Optional[list[str]], list[str], list[tuple[str, str]]]]:
-        """校验分发结果，返回每份 (id, 材料选择或 None, 任务, 先后对)；先后对 [前, 后]：前一个交了后一个才出现（§6.2）。"""
-        if not isinstance(plan, list) or not plan:
-            raise SynthesisError(f"{loop}: dispatch.py 必须返回非空列表 [{{id, materials?, tasks?, after?}}]")
+        """校验分发结果，返回每份 (id, 材料选择或 None, 任务, 先后对)；先后对 [前, 后]：前一个交了后一个才出现（§6.2）。
+        返回 [] 表示本 case 无需启动该 loop 的任何分片（0 次模型调用，直接由各轴 synth.py 收尾）。"""
+        if not isinstance(plan, list):
+            raise SynthesisError(f"{loop}: dispatch.py 必须返回列表 [{{id, materials?, tasks?, after?}}]")
+        if not plan:
+            return []
         allowed = {parse_entry(t).name for t in entries}
         out, covered = [], set()
         for spec in plan:
@@ -667,6 +670,14 @@ class AxisLoop:
             return LoopReport(status="failed", reason=problem, results={k: None for k in self.enabled}, states=dict(self.state),
                               events=list(self.events), llm_calls=0, tool_calls=0, seconds=0.0, archived=0, messages=[])
         notes = self.gate.prepare()
+        if self.run_state.fatal or self.gate.ledger.finished():
+            status = "failed" if self.run_state.fatal else "complete"
+            return LoopReport(status=status, reason=self.run_state.fatal,
+                              results={k: self.table.results.get(k) for k in self.enabled},
+                              states=dict(self.state), events=list(self.events),
+                              llm_calls=self.run_state.llm_calls, tool_calls=self.run_state.tool_calls,
+                              seconds=round(time.monotonic() - self.run_state.started, 1),
+                              archived=self.run_state.archived, messages=[], loops=list(self.loop_stats))
         result = self.gate.tool_loop("axis_loop", notes).run(case_header, ctx)
         status = "complete" if result.status == "complete" and not self.run_state.fatal else "failed"
         return LoopReport(status=status, reason=self.run_state.fatal or result.reason,

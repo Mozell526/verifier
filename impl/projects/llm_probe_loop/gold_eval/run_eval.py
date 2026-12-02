@@ -26,7 +26,7 @@ from impl.core.project_loader import load_project
 from impl.projects.llm_probe_loop.eval_axes import build_report
 
 from . import DEFAULT_DATASET, PROJECT_ID, REPO_ROOT, dataset_dir
-from .score import format_report, score_run
+from .score import combine_criteria_pred, format_report, score_run
 
 _LOCK = threading.Lock()
 
@@ -71,6 +71,7 @@ def _run_one(spec: Any, raw_case: dict[str, Any], variant: str, reports_dir: Pat
 
     results = {r["type_id"]: r for r in report.get("results") or []}
     ff = results.get("fulfillment") or {}
+    crit = results.get("criteria")
     loop = report.get("loop") or {}
     mv = report.get("main_verdict")
 
@@ -92,6 +93,22 @@ def _run_one(spec: Any, raw_case: dict[str, Any], variant: str, reports_dir: Pat
 
     out = ff.get("output") or {}
     pred = ff.get("verdict") or out.get("verdict") or (out.get("overall_fulfillment") or {}).get("status")
+    reasoning = str(out.get("reasoning_summary") or "")
+    pred, reasoning, crit_err = combine_criteria_pred(pred, reasoning, crit)
+    if crit_err:
+        return {
+            "case_key": cid,
+            "case_id": stored_case.id,
+            "trace_ids": tids,
+            "status": "failed",
+            "pred": None,
+            "main_verdict": mv,
+            "reasoning": "",
+            "error": crit_err[:500],
+            "llm_calls": loop.get("llm_calls", 0),
+            "tool_calls": loop.get("tool_calls", 0),
+            "seconds": round(time.monotonic() - started, 1),
+        }
     return {
         "case_key": cid,
         "case_id": stored_case.id,
@@ -99,7 +116,7 @@ def _run_one(spec: Any, raw_case: dict[str, Any], variant: str, reports_dir: Pat
         "status": "ok",
         "pred": pred,
         "main_verdict": mv,
-        "reasoning": str(out.get("reasoning_summary") or ""),
+        "reasoning": reasoning,
         "error": "",
         "llm_calls": loop.get("llm_calls", 0),
         "tool_calls": loop.get("tool_calls", 0),
