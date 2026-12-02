@@ -145,6 +145,14 @@ def validate_entry(name: str, entry: Any) -> Dict[str, Any]:
         if not TRACE_SOURCE_PATTERN.fullmatch(source):
             raise ValueError("case_criteria.source 必须是合法的信息源登记名")
         clean["case_criteria"] = {"source": source}
+    case_outputs = entry.get("case_outputs")
+    if case_outputs not in (None, "", {}):
+        if not isinstance(case_outputs, dict) or set(case_outputs) != {"source"}:
+            raise ValueError("case_outputs 写成 {source: 登记名}")
+        source = str(case_outputs.get("source") or "").strip()
+        if not TRACE_SOURCE_PATTERN.fullmatch(source):
+            raise ValueError("case_outputs.source 必须是合法的信息源登记名")
+        clean["case_outputs"] = {"source": source}
     mock_body = entry.get("mock_body")
     if mock_body not in (None, "", {}):
         if not isinstance(mock_body, dict):
@@ -260,7 +268,13 @@ def _validate_axes(raw: Any) -> list[Dict[str, Any]]:
         validate_es_refs(description)
         validate_mcp_refs(description)
         _require_material_refs(description, field=f"{label}.description", catalog=True)
-        axes.append({"type": type_id, "enabled": enabled, "description": description})
+        axis_entry: Dict[str, Any] = {"type": type_id, "enabled": enabled, "description": description}
+        raw_scope = item.get("scope", "")
+        if raw_scope not in (None, ""):
+            if not isinstance(raw_scope, str) or not AXIS_TYPE_PATTERN.fullmatch(raw_scope.strip()):
+                raise ValueError(f"{label}.scope 必须是小写字母开头、由小写字母/数字/_ 组成的标识符")
+            axis_entry["scope"] = raw_scope.strip()
+        axes.append(axis_entry)
     return axes
 
 

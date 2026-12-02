@@ -131,8 +131,10 @@ def parse_mcp(name: str, entry: dict, *, expand: bool = True) -> McpSource:
 
 TRACE_TYPES = ("agno", "langfuse")
 CRITERIA_TYPE = "case_criteria"
+OUTPUTS_TYPE = "case_outputs"
 _TRACE_KEYS = {"type", "description", "config"}
 _CRITERIA_KEYS = {"type", "description", "cases"}
+_OUTPUTS_KEYS = {"type", "description", "cases"}
 
 
 @dataclass(frozen=True)
@@ -148,6 +150,14 @@ class CaseCriteriaSource:
     """单题标准源登记：按 case_id 精确索引的单题特定评测标准（稀疏表，只列有标准的少数 case）。"""
     name: str
     cases: dict[str, str]
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class CaseOutputsSource:
+    """离线交付源登记：按 case_id 精确索引的离线业务产出（支持单点文本或盲测洗牌后的多候选结构）。"""
+    name: str
+    cases: dict[str, object]
     description: str = ""
 
 
@@ -184,8 +194,32 @@ def parse_case_criteria(name: str, entry: dict, expand: bool = True) -> CaseCrit
     return CaseCriteriaSource(name=name, cases=cases, description=description)
 
 
+def parse_case_outputs(name: str, entry: dict, expand: bool = True) -> CaseOutputsSource:
+    label = f"knowledge_sources.{name}"
+    _check_keys(entry, _OUTPUTS_KEYS, label)
+    description = entry.get("description", "")
+    if not isinstance(description, str):
+        raise ValueError(f"{label}.description 必须是字符串")
+    raw_cases = entry.get("cases")
+    if not isinstance(raw_cases, dict):
+        raise ValueError(f"{label}.cases 必须是 {{case_id: 交付内容}} 对象")
+    cases: dict[str, object] = {}
+    for cid, value in raw_cases.items():
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"{label}.cases 的键必须是非空 case_id 字符串")
+        if isinstance(value, str):
+            if not value.strip():
+                raise ValueError(f"{label}.cases[{cid!r}] 交付文本不能为空")
+            cases[cid.strip()] = value
+        elif isinstance(value, (dict, list)) and value:
+            cases[cid.strip()] = value
+        else:
+            raise ValueError(f"{label}.cases[{cid!r}] 必须是非空字符串、非空对象或非空数组")
+    return CaseOutputsSource(name=name, cases=cases, description=description)
+
+
 _PARSERS = {"es": parse_es, "mcp": parse_mcp, "agno": parse_trace, "langfuse": parse_trace,
-            CRITERIA_TYPE: parse_case_criteria}
+            CRITERIA_TYPE: parse_case_criteria, OUTPUTS_TYPE: parse_case_outputs}
 
 
 def load_registry() -> dict:
@@ -226,6 +260,10 @@ def load_mcp_source(name: str) -> McpSource:
 
 def load_case_criteria_source(name: str) -> CaseCriteriaSource:
     return _load(name, CRITERIA_TYPE)
+
+
+def load_case_outputs_source(name: str) -> CaseOutputsSource:
+    return _load(name, OUTPUTS_TYPE)
 
 
 def validate_source_entry(name: str, entry) -> dict:
